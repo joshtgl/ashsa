@@ -8,6 +8,12 @@
   ],
   "rangeStrategy": "bump",
   "prConcurrentLimit": 5,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "addLabels": [
+      "security"
+    ]
+  },
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": [
@@ -60,7 +66,7 @@
     {
       "customType": "regex",
       "managerFilePatterns": [
-        "/^\\.github\\/workflows\\/ci\\.yml$/"
+        "/^\\.github\\/workflows\\/advisories\\.yml$/"
       ],
       "matchStrings": [
         "cargo install (?<depName>cargo-deny) --version (?<currentValue>\\S+) --locked"
