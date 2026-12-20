@@ -1,0 +1,131 @@
+name: Security advisories
+
+# RustSec advisories are checked here instead of in ci.yml because their result changes
+# without any change to the repository: a new advisory can turn main red overnight and
+# would then block every unrelated pull request. This workflow runs the advisory check on
+# pull requests and pushes that touch dependencies, daily on a schedule, and on demand.
+# A failing scheduled or manual run on main opens (or updates) one issue titled
+# "Security advisories"; the next passing one closes it. Pull request runs never touch
+# issues.
+#
+# Do NOT make this workflow's job a required status check: it is path-filtered, so it
+# never runs on pull requests that do not touch dependencies, and a required check that
+# never reports leaves those pull requests blocked forever.
+
+on:
+  pull_request:
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - deny.toml
+      - .github/workflows/advisories.yml
+  push:
+    branches:
+      - main
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - deny.toml
+      - .github/workflows/advisories.yml
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: Check advisories
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.check.outputs.status }}
+      report: ${{ steps.check.outputs.report }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.0 --locked
+
+      - name: Check security advisories
+        id: check
+        run: |
+          status=0
+          cargo deny --color never check advisories > advisories.log 2>&1 || status=$?
+          cat advisories.log
+          # Issue bodies are limited to 65536 characters; iconv drops a character cut in half.
+          delimiter="EOF_$(openssl rand -hex 16)"
+          {
+            echo "status=$status"
+            echo "report<<$delimiter"
+            head -c 60000 advisories.log | iconv -c -f UTF-8 -t UTF-8
+            echo
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Fail on advisories
+        if: steps.check.outputs.status != '0'
+        run: exit 1
+
+  report:
+    name: Report advisories
+    needs: advisories
+    # Scheduled and manual runs on main only; never pull requests or pushes. Skipped when
+    # the check itself did not get to run (for example a failed cargo-deny install).
+    if: >-
+      always()
+      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+      && needs.advisories.outputs.status != ''
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the advisories issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STATUS: ${{ needs.advisories.outputs.status }}
+          REPORT: ${{ needs.advisories.outputs.report }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Security advisories"
+          number="$(gh issue list --state open --limit 1000 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")"
+
+          if [ "$STATUS" = "0" ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --comment "\`cargo deny check advisories\` passes again: $RUN_URL"
+            fi
+            exit 0
+          fi
+
+          {
+            echo "\`cargo deny check advisories\` failed on main: $RUN_URL"
+            echo
+            echo "Fix by updating the affected crates, or add a reasoned \`[advisories] ignore\` entry to \`deny.toml\`. This issue is updated by every failing scheduled run and closed by the next passing one."
+            echo
+            echo '```text'
+            printf '%s\n' "$REPORT"
+            echo '```'
+          } > body.md
+
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file body.md
+          else
+            gh label create security --color B60205 --description "Security advisories and fixes" 2>/dev/null || true
+            gh issue create --title "$title" --label security --body-file body.md \
+              || gh issue create --title "$title" --body-file body.md
+          fi
